@@ -3064,13 +3064,10 @@ end
 function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto; observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
-    if observed_units !== nothing
-        noiseparams_obs = [noiseparams[i] for i in observed_units]
-        reporter_obs = reporter[observed_units]
-        d = set_d(noiseparams_obs, reporter_obs)
-    else
-        d = set_d(noiseparams, reporter)
-    end
+    units = observed_units !== nothing ? observed_units : findall(rep -> rep.n > 0, reporter)
+    noiseparams_obs = [noiseparams[i] for i in units]
+    reporter_obs = reporter[units]
+    d = set_d(noiseparams_obs, reporter_obs)
     if hmm_stack === HMM_STACK_AD
         ll, logpredictions = _tracewise_logpredictions(trace[1], hmm_stack) do tr
             a, p0 = make_ap(rates, couplingStrength, interval, components, method; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -3091,13 +3088,10 @@ function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter
     coupling_rates = [couplingStrength[k] * rates[components.targets[k][1]][components.targets[k][2]]
                       for k in eachindex(components.targets)]
     kf = _hmm_kolmogorov_fn(hmm_stack)
-    if observed_units !== nothing
-        noiseparams_obs = [noiseparams[i] for i in observed_units]
-        reporter_obs = reporter[observed_units]
-        d = set_d(noiseparams_obs, reporter_obs)
-    else
-        d = set_d(noiseparams, reporter)
-    end
+    units = observed_units !== nothing ? observed_units : findall(rep -> rep.n > 0, reporter)
+    noiseparams_obs = [noiseparams[i] for i in units]
+    reporter_obs = reporter[units]
+    d = set_d(noiseparams_obs, reporter_obs)
     if hmm_stack === HMM_STACK_AD
         ll, logpredictions = _tracewise_logpredictions(trace[1], hmm_stack) do tr
             a, p0 = make_ap(rates, coupling_rates, interval, components, method; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
