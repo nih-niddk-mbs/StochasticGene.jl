@@ -268,7 +268,9 @@ not.
 
 For array-level use, `finite_trace_center_correlation(moment,
 window_lengths)` applies the same linear operation to any symmetric theoretical
-moment curve.
+moment curve. To penalize the trace-centered (or infinite-record) cross- or
+auto-covariance directly during coupled MH trace fitting, see
+[`CrossCorrelationRegularizer`](@ref).
 
 For repeated correlation calculations, use:
 

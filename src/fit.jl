@@ -54,7 +54,7 @@ Posterior / variational inference is selected by **`inference_method`** (default
 - `insertstep=1`: R step where reporter is inserted. Must be >= 1; when R = 0, insertstep is ignored (no RNA steps).
 - `label::String=""`: label stem for outputs and for looking up prior artifacts under the resolved [`resultfolder`](@ref) (e.g. [`readrates`](@ref), proposal reuse in [`get_propcv`](@ref)); when empty, `create_label` builds a default from `datatype`, `cell`, and `datacond`.
 - `maxtime=60`: maximum wall time for **MH** (warmup + sampling together); numeric value is **seconds** (same units as `Base.time()`), split between warmup and sampling in proportion to `warmupsteps` and `samplesteps` (see [`metropolis_hastings`](@ref)). NUTS/ADVI wall time is primarily controlled via method-specific options produced by [`load_options`](@ref) unless otherwise documented.
-- `method=Tsit5()`: DifferentialEquations.jl numerical method (e.g. Tsit5(), Tsit5(),...); use a tuple for hierarchical models: method = tuple(method, Bool) = (numerical method (currently not used), true if transition rates are shared)
+- `method=:auto`: Kolmogorov forward solver for trace HMMs: `:auto` (default; selects sparse uniformization with scaling-and-squaring for sparse CTMC generators and `LinearAlgebra.exp!` otherwise; see [`select_kolmogorov_method`](@ref)), `:uniformization`, `:exp`, `:tsit5`, or an `OrdinaryDiffEq` algorithm such as `Tsit5()`. Use a tuple `(method, shared::Bool)` for hierarchical models (`shared=true` shares transition rates across traces).
 - `nalleles=1`: number of alleles, value in alleles folder will be used if it exists, for coupled models, nalleles is only used when computing steady state RNA histograms and considered uncoupled.  For add coupled alleles as units and set nalleles to 1.
 - `nchains::Int=2`: number of parallel chains passed to [`run_inference`](@ref) for [`fit(nchains, data, model, ...)`](@ref) (MH pooled chains; NUTS/ADVI multi-chain with merging when `nchains > 1`). Align swarm `-p` with this when using cluster helpers.
 - `noisepriors=[]`: priors of observation noise (use empty set if not fitting traces), superseded if priormean is set
@@ -81,7 +81,7 @@ Posterior / variational inference is selected by **`inference_method`** (default
 - `samplesteps::Int=1000000`: MH — posterior samples to collect; ADVI — maps to `maxiter` unless `maxiter` is set explicitly. Ignored by NUTS; use `n_samples` for NUTS.
 - `sample_stride::Int=1`: MH only — store every `sample_stride`-th posterior sample from the `samplesteps` total MH steps. Aliases: `samplestep`, `thin`, `thin_interval`, `thinning`, `sample_interval`, `sample_every`.
 - `hmm_batchsize=16`, `tune_hmm_batchsize=false`, `hmm_batch_tuning_seconds=120.0`: optional per-chain startup batch tuning for `likelihood_executor=:batched`; independent of sampler warmup. The soft tuning budget is capped at 10% of `maxtime` and deducted from the remaining MH time. See [`load_options`](@ref).
-- `regularizers=()`: optional MH penalties, such as [`JointResidenceRegularizer`](@ref). Requires supported coupled trace paths; raw likelihood/ML/AIC and pointwise WAIC inputs stay unpenalized. The resulting sampling distribution is regularized. NUTS/ADVI and `optimize=true` do not support active regularizers.
+- `regularizers=()`: optional MH penalties, such as [`JointResidenceRegularizer`](@ref) or [`CrossCorrelationRegularizer`](@ref). Requires supported coupled trace paths; raw likelihood/ML/AIC and pointwise WAIC inputs stay unpenalized. The resulting sampling distribution is regularized. NUTS/ADVI and `optimize=true` do not support active regularizers.
 - `init_jitter::Real=0.0`: MH only — add per-chain Gaussian jitter in sampling coordinates before the initial likelihood evaluation. `init_jitter_individual` overrides this for hierarchical individual-level parameters, and `init_jitter_noise` overrides it for fitted noise parameters.
 - `merge_max_memory`: MH multi-chain merge/statistics memory budget in bytes. Alias `merge_max_gb` accepts GiB.
 - `S=0`: number of splice sites (set to 0 for classic telegraph models and R - insertstep + 1 for GRS models)
@@ -228,7 +228,7 @@ const _FIT_DEFAULTS = (
     burst=false,
     optimize=false,
     writesamples=false,
-    method=Tsit5(),
+    method=:auto,
     zeromedian=true,
     datacol=3,
     ejectnumber=1,
@@ -459,24 +459,24 @@ function fit(; key=nothing, kwargs...)
 end
 
 """
-    fit(nchains::Int, datatype::String, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=Tsit5(), zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
+    fit(nchains::Int, datatype::String, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=:auto, zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
 
 Positional entry point that **`readrates`** from `resultfolder`, then calls the `fit(rinit, nchains, …)` overload with the same arguments. Trailing **`kwargs`** are forwarded to that inner call (inference / sampler options per `_MAKE_STRUCTURES_OPTION_KW`, and optional migration keywords **`traceinfo`** / **`dttype`** consumed there).
 
 """
-function fit(nchains::Int, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=Tsit5(), zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
+function fit(nchains::Int, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=:auto, zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
     S = reset_S(S, R, insertstep)
     nalleles = alleles(gene, cell, root, nalleles=nalleles)
     fit(readrates(folder_path(resultfolder, root, "results"), label, gene, G, R, S, insertstep, nalleles, ratetype), nchains, datatype, datapath, gene, cell, datacond, resultfolder, label, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling, grid, root, maxtime, elongationtime, priormean, priorcv, nalleles, onstates, decayrate, splicetype, probfn, noisepriors, hierarchical, ratetype, propcv, samplesteps, warmupsteps, temp, temprna, burst, optimize, writesamples, method, zeromedian, datacol, ejectnumber, yieldfactor, trace_specs, dwell_specs; kwargs...)
 end
 
 """
-    fit(rinit, nchains::Int, datatype::String, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=Tsit5(), zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
+    fit(rinit, nchains::Int, datatype::String, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=:auto, zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
 
 Builds **`data`**, **`model`**, and **`options`** via [`make_structures`](@ref), then runs `fit(nchains, data, model, options, …)`. Trailing **`kwargs`**: keys in `_MAKE_STRUCTURES_OPTION_KW` become inference/sampler options; **`traceinfo`** / **`dttype`** (if present) are accepted for backward compatibility and passed as legacy dwell/trace inputs to [`make_structures`](@ref).
 
 """
-function fit(rinit, nchains::Int, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=Tsit5(), zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
+function fit(rinit, nchains::Int, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=:auto, zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; kwargs...)
     println(now())
     resultfolder = folder_path(resultfolder, root, "results", make=true)
     kwp = Dict{Symbol,Any}(pairs(kwargs))
@@ -1172,7 +1172,7 @@ Create and configure data, model, and options structures for fitting.
 - `warmupsteps`: Number of warmup steps (default: 0)
 - `temp`: Temperature (default: 1.0)
 - `temprna`: RNA temperature (default: 1.0)
-- `method`: Numerical method (default: Tsit5())
+- `method`: Kolmogorov forward solver (`:auto`, `:uniformization`, `:exp`, `:tsit5`, or an `OrdinaryDiffEq` algorithm such as `Tsit5()`; default: `:auto`)
 - `zeromedian`: Whether to zero median (default: true)
 - `datacol`: Data column (default: 3)
 - `ejectnumber`: Ejection number (default: 1)
@@ -1196,7 +1196,7 @@ Create and configure data, model, and options structures for fitting.
 - Loads proposal covariance via [`get_propcv`](@ref) after fittedparam is determined, enabling validation against actual model parameters
 - Optional trailing `kwargs...` (filtered to inference / sampler option keys; see `_MAKE_STRUCTURES_OPTION_KW` in the source) are merged into the run dict before [`load_options`](@ref) (e.g. `inference_method=:nuts`, `parallel=:distributed`, `gradient=:finite`).
 """
-function make_structures(rinit, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, method=Tsit5(), zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; legacy_traceinfo=nothing, legacy_dttype=nothing, kwargs...)
+function make_structures(rinit, datatype, datapath, gene, cell, datacond, resultfolder::String, label::String, fittedparam, fixedeffects, transitions, G, R, S, insertstep, coupling::Tuple=tuple(), grid=nothing, root=".", maxtime=60, elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median", propcv=0.01, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, method=:auto, zeromedian=true, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, trace_specs=[], dwell_specs=[]; legacy_traceinfo=nothing, legacy_dttype=nothing, kwargs...)
     kw = Dict{Symbol,Any}(pairs(kwargs))
     run_spec = _current_run_spec[] === nothing ? Dict{Symbol,Any}() : Dict{Symbol,Any}(_current_run_spec[])
     shared_parameters = pop!(kw, :shared_parameters, get(run_spec, :shared_parameters, nothing))
@@ -4113,8 +4113,8 @@ end
     trace_prior_variables(transitions, R, S, insertstep, hierarchical, fixed, noisepriors, elongationtime, propcv;
         initprior=0.1, ejectprior=0.05, nfitted=[1, 3], coupling=false, fitcoupling=false)
 
-Construct prior means, prior CVs, fitted-parameter indices, fixed-effects tuple, hierarchical spec, ODE
-`method` (`Tsit5()` or `(Tsit5(), true)`), and proposal CV for **trace-oriented GRSM** single-unit models (common for live-cell
+Construct prior means, prior CVs, fitted-parameter indices, fixed-effects tuple, hierarchical spec, Kolmogorov
+`method` (`:auto` or `(:auto, true)`), and proposal CV for **trace-oriented GRSM** single-unit models (common for live-cell
 traces and single-gene batches). For **non-hierarchical, non-coupling** cases, `priormean` and `priorcv`
 match the same `prior_ratemean_trace` / `priorcv_trace_grsm` construction used automatically by
 `fit(...)` when `priormean` is empty (see `set_priormean`). For hierarchical or fixed-rates recipes,
@@ -4135,10 +4135,10 @@ this helper still fills `fittedparam`, `fixedeffects`, and hyperparameter blocks
 function trace_prior_variables(transitions, R::Int, S::Int, insertstep, hierarchical::Bool, fixed::Bool, noisepriors, elongationtime, propcv, initprior=0.1, ejectprior=0.05, nfitted=[1, 3], coupling=false, fitcoupling=false)
     n = num_rates(transitions, R, S, insertstep)
     if hierarchical
-        method = (Tsit5(), true)
+        method = (:auto, true)
         propcv == 0.0 && (propcv = 0.001)
     else
-        method = Tsit5()
+        method = :auto
         propcv == 0.0 && (propcv = 0.005)
     end
     if fixed

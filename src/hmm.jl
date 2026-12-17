@@ -118,13 +118,13 @@ function fkf(u::Matrix, p, t)
 end
 
 """
-    fkf!(du,u::Matrix, p, t)
+    fkf!(du, u::Matrix, p, t)
 
-in place update of du of Kolmogorov forward equation for DifferentialEquations.jl
-
+In-place update `du = u * p` of the Kolmogorov forward equation for DifferentialEquations.jl.
+Uses `mul!` to avoid allocating a dense `N × N` matrix at every RHS evaluation.
 """
 function fkf!(du, u::Matrix, p, t)
-    du .= u * p
+    mul!(du, u, p)
 end
 
 """
@@ -137,24 +137,395 @@ function fkb(u::Matrix, p, t)
 end
 
 """
-    fkb!(du,u::Matrix, p, t)
+    fkb!(du, u::Matrix, p, t)
 
-in place update of du of Kolmogorov backward equation for DifferentialEquations.jl
+In-place update `du = -u * p` of the Kolmogorov backward equation for DifferentialEquations.jl.
 """
 function fkb!(du, u::Matrix, p, t)
-    du .= -u * p
+    mul!(du, u, p, -1.0, 0.0)
+end
+
+const _KOLMOGOROV_SPARSE_DENSITY_THRESHOLD = 0.25
+const _KOLMOGOROV_UNIF_LAMBDA_CAP = 24.0
+const _KOLMOGOROV_UNIF_TOL = 1e-15
+
+_is_sparse_generator(Q::SparseMatrixCSC) = true
+_is_sparse_generator(Q::Adjoint{<:Any,<:SparseMatrixCSC}) = true
+_is_sparse_generator(Q::Transpose{<:Any,<:SparseMatrixCSC}) = true
+_is_sparse_generator(::AbstractMatrix) = false
+
+_sparse_nnz_generator(Q::SparseMatrixCSC) = nnz(Q)
+_sparse_nnz_generator(Q::Adjoint{<:Any,<:SparseMatrixCSC}) = nnz(parent(Q))
+_sparse_nnz_generator(Q::Transpose{<:Any,<:SparseMatrixCSC}) = nnz(parent(Q))
+
+# Validate in a single pass whether Q is a finite (sub-)stochastic CTMC generator:
+# diagonals <= 0, off-diagonals >= 0, and row sums <= 0 (up to floating-point rounding).
+# Returns (valid::Bool, gamma::Float64, is_zero::Bool) where gamma = max_i(-Q[i,i]).
+function _validate_ctmc_generator(Q::Union{Adjoint{T,<:SparseMatrixCSC{T}},Transpose{T,<:SparseMatrixCSC{T}}}) where {T<:Union{Float32,Float64}}
+    Qtr = parent(Q)
+    n, m = size(Qtr)
+    n == m || return (false, 0.0, false)
+    n == 0 && return (true, 0.0, true)
+    rv = rowvals(Qtr)
+    nz = nonzeros(Qtr)
+    gamma = 0.0
+    max_pos_diag = 0.0
+    min_offdiag = 0.0
+    max_rowsum = -Inf
+    any_nonzero = false
+    @inbounds for j in 1:n
+        rs = 0.0
+        for idx in nzrange(Qtr, j)
+            v = Float64(nz[idx])
+            isfinite(v) || return (false, 0.0, false)
+            if v != 0.0
+                any_nonzero = true
+            end
+            rs += v
+            i = rv[idx]
+            if i == j
+                if v > max_pos_diag
+                    max_pos_diag = v
+                elseif -v > gamma
+                    gamma = -v
+                end
+            else
+                if v < min_offdiag
+                    min_offdiag = v
+                end
+            end
+        end
+        if rs > max_rowsum
+            max_rowsum = rs
+        end
+    end
+    scale = max(gamma, 1.0)
+    valid = isfinite(gamma) &&
+        max_pos_diag <= 1e-13 * scale &&
+        min_offdiag >= -1e-13 * scale &&
+        max_rowsum <= 1e-11 * scale
+    return (valid, gamma, !any_nonzero)
+end
+
+function _validate_ctmc_generator(Q::SparseMatrixCSC{T}) where {T<:Union{Float32,Float64}}
+    n, m = size(Q)
+    n == m || return (false, 0.0, false)
+    n == 0 && return (true, 0.0, true)
+    rv = rowvals(Q)
+    nz = nonzeros(Q)
+    rowsums = zeros(Float64, n)
+    gamma = 0.0
+    max_pos_diag = 0.0
+    min_offdiag = 0.0
+    any_nonzero = false
+    @inbounds for j in 1:n
+        for idx in nzrange(Q, j)
+            v = Float64(nz[idx])
+            isfinite(v) || return (false, 0.0, false)
+            if v != 0.0
+                any_nonzero = true
+            end
+            i = rv[idx]
+            rowsums[i] += v
+            if i == j
+                if v > max_pos_diag
+                    max_pos_diag = v
+                elseif -v > gamma
+                    gamma = -v
+                end
+            else
+                if v < min_offdiag
+                    min_offdiag = v
+                end
+            end
+        end
+    end
+    scale = max(gamma, 1.0)
+    valid = isfinite(gamma) &&
+        max_pos_diag <= 1e-13 * scale &&
+        min_offdiag >= -1e-13 * scale &&
+        maximum(rowsums) <= 1e-11 * scale
+    return (valid, gamma, !any_nonzero)
+end
+
+function _validate_ctmc_generator(Q::AbstractMatrix)
+    n, m = size(Q)
+    n == m || return (false, 0.0, false)
+    eltype(Q) <: Union{Float32,Float64} || return (false, 0.0, false)
+    n == 0 && return (true, 0.0, true)
+    gamma = 0.0
+    max_pos_diag = 0.0
+    min_offdiag = 0.0
+    max_rowsum = -Inf
+    any_nonzero = false
+    @inbounds for i in 1:n
+        rs = 0.0
+        for j in 1:n
+            v = Float64(Q[i, j])
+            isfinite(v) || return (false, 0.0, false)
+            if v != 0.0
+                any_nonzero = true
+            end
+            rs += v
+            if i == j
+                if v > max_pos_diag
+                    max_pos_diag = v
+                elseif -v > gamma
+                    gamma = -v
+                end
+            else
+                if v < min_offdiag
+                    min_offdiag = v
+                end
+            end
+        end
+        if rs > max_rowsum
+            max_rowsum = rs
+        end
+    end
+    scale = max(gamma, 1.0)
+    valid = isfinite(gamma) &&
+        max_pos_diag <= 1e-13 * scale &&
+        min_offdiag >= -1e-13 * scale &&
+        max_rowsum <= 1e-11 * scale
+    return (valid, gamma, !any_nonzero)
+end
+
+# Write `scale * Q` directly into a dense Float64 buffer without creating intermediate sparse arrays.
+function _materialize_scaled!(A::Matrix{Float64}, Q::Union{Adjoint{<:Real,<:SparseMatrixCSC},Transpose{<:Real,<:SparseMatrixCSC}}, scale::Float64)
+    fill!(A, 0.0)
+    Qtr = parent(Q)
+    rv = rowvals(Qtr)
+    nz = nonzeros(Qtr)
+    n = size(Qtr, 2)
+    @inbounds for j in 1:n
+        for idx in nzrange(Qtr, j)
+            A[j, rv[idx]] = scale * Float64(nz[idx])
+        end
+    end
+    return A
+end
+
+function _materialize_scaled!(A::Matrix{Float64}, Q::SparseMatrixCSC{<:Real}, scale::Float64)
+    fill!(A, 0.0)
+    rv = rowvals(Q)
+    nz = nonzeros(Q)
+    n = size(Q, 2)
+    @inbounds for j in 1:n
+        for idx in nzrange(Q, j)
+            A[rv[idx], j] = scale * Float64(nz[idx])
+        end
+    end
+    return A
+end
+
+function _materialize_scaled!(A::Matrix{Float64}, Q::AbstractMatrix, scale::Float64)
+    A .= scale .* Q
+    return A
+end
+
+# Build uniformized substochastic transition matrix P = I + inv_gamma * Q while preserving sparsity layout.
+function _scale_and_shift_sparse_copy(S::SparseMatrixCSC{<:Real}, inv_gamma::Float64)
+    n = size(S, 1)
+    P = SparseMatrixCSC{Float64,Int}(S)
+    rv = rowvals(P)
+    nz = nonzeros(P)
+    missing_diags = Int[]
+    @inbounds for j in 1:n
+        has_diag = false
+        for idx in nzrange(P, j)
+            v = nz[idx] * inv_gamma
+            if rv[idx] == j
+                v += 1.0
+                nz[idx] = v < 0.0 ? 0.0 : v
+                has_diag = true
+            else
+                nz[idx] = v < 0.0 ? 0.0 : v
+            end
+        end
+        if !has_diag
+            push!(missing_diags, j)
+        end
+    end
+    if !isempty(missing_diags)
+        for j in missing_diags
+            P[j, j] = 1.0
+        end
+    end
+    return P
+end
+
+_build_uniformized_P(Q::Adjoint{<:Real,<:SparseMatrixCSC}, inv_gamma::Float64) =
+    _scale_and_shift_sparse_copy(parent(Q), inv_gamma)'
+
+_build_uniformized_P(Q::Transpose{<:Real,<:SparseMatrixCSC}, inv_gamma::Float64) =
+    transpose(_scale_and_shift_sparse_copy(parent(Q), inv_gamma))
+
+_build_uniformized_P(Q::SparseMatrixCSC{<:Real}, inv_gamma::Float64) =
+    _scale_and_shift_sparse_copy(Q, inv_gamma)
+
+function _build_uniformized_P(Q::AbstractMatrix, inv_gamma::Float64)
+    n = size(Q, 1)
+    P = Matrix{Float64}(undef, n, n)
+    @inbounds for j in 1:n, i in 1:n
+        v = Float64(Q[i, j]) * inv_gamma + (i == j ? 1.0 : 0.0)
+        P[i, j] = v < 0.0 ? 0.0 : v
+    end
+    return P
+end
+
+function _poisson_truncation(lambda::Float64, tol::Float64=_KOLMOGOROV_UNIF_TOL)
+    w = exp(-lambda)
+    cdf = w
+    k = 0
+    while 1.0 - cdf > tol && k < 256
+        k += 1
+        w *= lambda / k
+        cdf += w
+    end
+    return k
+end
+
+function _kolmogorov_forward_exp(Q, interval)
+    if interval == 0
+        T = promote_type(float(eltype(Q)), float(typeof(interval)))
+        return Matrix{T}(I, size(Q))
+    end
+    if eltype(Q) <: Union{Float32,Float64} && interval isa Union{Float32,Float64,Integer}
+        n = size(Q, 1)
+        A = Matrix{Float64}(undef, n, n)
+        _materialize_scaled!(A, Q, Float64(interval))
+        return LinearAlgebra.exp!(A)
+    end
+    return _matrix_exp_dispatch(interval * Matrix(Q))
+end
+
+function _optimal_uniformization_squarings(lam_tot::Float64, n::Int, nnz_q::Int, tol::Float64)
+    # Cap per-step lambda so exp(-lambda) >= 3.7e-11 (no Float64 underflow) and K <= 75.
+    s_min = lam_tot <= _KOLMOGOROV_UNIF_LAMBDA_CAP ? 0 : ceil(Int, log2(lam_tot / _KOLMOGOROV_UNIF_LAMBDA_CAP))
+    s_max = lam_tot <= 0.5 ? 0 : max(s_min, ceil(Int, log2(lam_tot / 0.5)))
+    nthreads = max(1, LinearAlgebra.BLAS.get_num_threads())
+    nnz_per_row = max(1.0, nnz_q / max(1, n))
+    # Approximate cost of one dense BLAS3 dgemm relative to one sparse-by-dense mul!.
+    dense_to_sparse = n / (5.0 * nthreads * nnz_per_row)
+    best_s = s_min
+    best_cost = Inf
+    for s in s_min:s_max
+        lam = ldexp(lam_tot, -s)
+        K = _poisson_truncation(lam, tol)
+        cost = K + s * dense_to_sparse
+        if cost < best_cost
+            best_cost = cost
+            best_s = s
+        end
+    end
+    return best_s
+end
+
+function _kolmogorov_forward_uniformization(
+    Q,
+    interval;
+    lambda_max::Union{Nothing,Float64}=nothing,
+    tol::Float64=_KOLMOGOROV_UNIF_TOL,
+    _validated=nothing,
+)
+    interval isa Union{Float32,Float64,Integer} ||
+        throw(ArgumentError("Uniformization requires a real Float32/Float64/Integer interval; got $(typeof(interval)). Use :exp for AD/generic types."))
+    dt = Float64(interval)
+    (isfinite(dt) && dt >= 0.0) ||
+        throw(ArgumentError("Uniformization requires a finite nonnegative interval; got $interval."))
+    valid, gamma, is_zero = _validated === nothing ? _validate_ctmc_generator(Q) : _validated
+    valid ||
+        throw(ArgumentError("Uniformization requires a finite Float32/Float64 (sub-)stochastic CTMC generator (nonpositive diagonals, nonnegative off-diagonals, nonpositive row sums). Use :exp or :auto for general matrices."))
+    n = size(Q, 1)
+    if dt == 0.0 || is_zero || gamma == 0.0
+        return Matrix{Float64}(I, n, n)
+    end
+    lam_tot = gamma * dt
+    isfinite(lam_tot) || return _kolmogorov_forward_exp(Q, dt)
+    s = if lambda_max === nothing
+        nnz_q = _is_sparse_generator(Q) ? _sparse_nnz_generator(Q) : n * n
+        _optimal_uniformization_squarings(lam_tot, n, nnz_q, tol)
+    else
+        lam_tot <= lambda_max ? 0 : ceil(Int, log2(lam_tot / lambda_max))
+    end
+    lam = ldexp(lam_tot, -s)
+    K = _poisson_truncation(lam, tol)
+
+    P = _build_uniformized_P(Q, inv(gamma))
+
+    w = Vector{Float64}(undef, K + 1)
+    w[1] = exp(-lam)
+    @inbounds for k in 1:K
+        w[k + 1] = w[k] * (lam / k)
+    end
+
+    S = Matrix{Float64}(undef, n, n)
+    tmp = Matrix{Float64}(undef, n, n)
+    if K == 0
+        fill!(S, 0.0)
+        @inbounds for i in 1:n
+            S[i, i] = w[1]
+        end
+    else
+        _materialize_scaled!(S, P, w[K + 1])
+        @inbounds for i in 1:n
+            S[i, i] += w[K]
+        end
+        for k in (K - 1):-1:1
+            mul!(tmp, S, P)
+            @inbounds for i in 1:n
+                tmp[i, i] += w[k]
+            end
+            S, tmp = tmp, S
+        end
+    end
+
+    for _ in 1:s
+        mul!(tmp, S, S)
+        S, tmp = tmp, S
+    end
+    return S
 end
 
 """
-    kolmogorov_forward_ad(Q, interval, method=Tsit5(), save=false)
+    select_kolmogorov_method(Q, interval) -> Symbol
 
-return the solution of the Kolmogorov forward equation 
-returns initial condition and solution at time = interval
+Choose the fastest exact solver for [`kolmogorov_forward`](@ref) on `(Q, interval)` when `method=:auto`:
+
+- Returns `:uniformization` when `Q` is a sparse `Float32`/`Float64` (sub-)stochastic CTMC generator
+  with density `< 25%` and `interval >= 0` (sparse uniformization with Horner evaluation and BLAS3
+  scaling-and-squaring: `O(N * nnz(Q))` when non-stiff, logarithmic in stiffness, and guaranteed nonnegative).
+- Returns `:exp` otherwise (dense matrices, high fill-in `>= 25%`, negative `interval`, non-generator
+  matrices, or generic/AD element types such as `ForwardDiff.Dual`), using Higham's scaling-and-squaring
+  Padé matrix exponential (`LinearAlgebra.exp!`) or `_matrix_exp_dispatch`.
+"""
+function select_kolmogorov_method(Q, interval)
+    if !(eltype(Q) <: Union{Float32,Float64}) || !(interval isa Union{Float32,Float64,Integer})
+        return :exp
+    end
+    dt = Float64(interval)
+    if !(isfinite(dt) && dt >= 0.0)
+        return :exp
+    end
+    n, m = size(Q)
+    if n == m && n > 0 && _is_sparse_generator(Q) && _sparse_nnz_generator(Q) < _KOLMOGOROV_SPARSE_DENSITY_THRESHOLD * n * n
+        valid, _, _ = _validate_ctmc_generator(Q)
+        valid && return :uniformization
+    end
+    return :exp
+end
+
+"""
+    kolmogorov_forward_ad(Q, interval, method=:auto, save=false)
+
+Return the solution `exp(interval * Q)` of the Kolmogorov forward equation along the AD path.
+Uses `_matrix_exp_dispatch`, which supports `ForwardDiff.Dual` and avoids ODE adjoints for Zygote.
 
 - `Q`: transition rate matrix
 - `interval`: interval between frames (total integration time)
 """
-function kolmogorov_forward_ad(Q, interval, method=Tsit5(), save=false)
+function kolmogorov_forward_ad(Q, interval, method=:auto, save=false)
     # For Zygote path, avoid differentiating through ODE adjoints (very high memory use).
     # The exact solution of dU/dt = UQ with U(0)=I is U(t)=exp(tQ).
     # Use `_matrix_exp_dispatch`: `LinearAlgebra.exp`/`exp!` do not support ForwardDiff.Dual.
@@ -163,49 +534,97 @@ function kolmogorov_forward_ad(Q, interval, method=Tsit5(), save=false)
 end
 
 """
-    kolmogorov_forward(Q, interval, method=Tsit5(), save=false)
+    kolmogorov_forward(Q, interval, method=:auto, save=false)
 
-Solve the Kolmogorov forward equation to time `interval` using the in-place RHS `fkf!` (fast path for MCMC / fitting).
-For Zygote through `solve`, use [`kolmogorov_forward_ad`](@ref) or `ll_hmm` / `ll_hmm_trace` with `hmm_stack=HMM_STACK_AD`.
+Solve the Kolmogorov forward equation `dU/dt = U * Q`, `U(0) = I`, to time `interval`.
 
+# Supported `method` values
+- `:auto` (default): automatically selects `:uniformization` for sparse (sub-)stochastic CTMC generators
+  and `:exp` for dense, non-generator, or AD/generic matrices (see [`select_kolmogorov_method`](@ref)).
+- `:uniformization`: sparse uniformization with Horner evaluation and BLAS3 scaling-and-squaring
+  (strictly nonnegative, exact to machine precision, logarithmic in stiffness).
+- `:exp`: Higham scaling-and-squaring Padé matrix exponential (`LinearAlgebra.exp!` for `Float32`/`Float64`,
+  `_matrix_exp_dispatch` for generic/AD types).
+- `:tsit5` or any `OrdinaryDiffEq` algorithm (e.g. `Tsit5()`, `Vern7()`, `Rodas5()`): integrates the
+  matrix ODE using the in-place `mul!`-based RHS `fkf!`.
+
+For Zygote / ForwardDiff differentiation through the trace HMM likelihood, use [`kolmogorov_forward_ad`](@ref)
+or `hmm_stack=HMM_STACK_AD`.
+
+# Arguments
 - `Q`: transition rate matrix
 - `interval`: interval between frames (total integration time)
+- `method`: solver choice (`:auto`, `:uniformization`, `:exp`, `:tsit5`, or an ODE algorithm)
+- `save`: passed to `save_everystep` when using an ODE algorithm (default `false`)
 """
-function kolmogorov_forward(Q, interval, method=Tsit5(), save=false)
-    tspan = (0.0, interval)
-    prob = ODEProblem(fkf!, Matrix(I, size(Q)), tspan, Q)
+function kolmogorov_forward(Q, interval, method=:auto, save=false)
+    if method === :auto
+        if eltype(Q) <: Union{Float32,Float64} && interval isa Union{Float32,Float64,Integer}
+            dt = Float64(interval)
+            n, m = size(Q)
+            if isfinite(dt) && dt >= 0.0 && n == m && n > 0 && _is_sparse_generator(Q) &&
+                    _sparse_nnz_generator(Q) < _KOLMOGOROV_SPARSE_DENSITY_THRESHOLD * n * n
+                validated = _validate_ctmc_generator(Q)
+                if validated[1]
+                    return _kolmogorov_forward_uniformization(Q, dt; _validated=validated)
+                end
+            end
+        end
+        return _kolmogorov_forward_exp(Q, interval)
+    elseif method === :uniformization
+        return _kolmogorov_forward_uniformization(Q, interval)
+    elseif method === :exp
+        return _kolmogorov_forward_exp(Q, interval)
+    elseif method === :tsit5
+        return kolmogorov_forward(Q, interval, Tsit5(), save)
+    elseif method isa Symbol
+        throw(ArgumentError("Unknown Kolmogorov forward method :$method. Expected :auto, :uniformization, :exp, :tsit5, or an OrdinaryDiffEq solver such as Tsit5()."))
+    end
+    t_end = float(interval)
+    tspan = (zero(t_end), t_end)
+    u0 = Matrix{float(eltype(Q))}(I, size(Q))
+    prob = ODEProblem(fkf!, u0, tspan, Q)
     sol = solve(prob, method, save_everystep=save)
     sol.u[end]
 end
 
 
 """
-    kolmogorov_backward(Q, interval, method=Tsit5(), save=false)
+    kolmogorov_backward_ad(Q, interval, method=:auto, save=false)
 
-return the solution of the Kolmogorov backward equation 
-returns initial condition and solution at time = interval
+Return the solution `exp(-interval * Q)` of the Kolmogorov backward equation along the AD path.
 
 - `Q`: transition rate matrix
 - `interval`: interval between frames (total integration time)
 """
-function kolmogorov_backward_ad(Q, interval, method=Tsit5(), save=false)
+function kolmogorov_backward_ad(Q, interval, method=:auto, save=false)
     Qp = Matrix(Q)
     _matrix_exp_dispatch(-interval * Qp)
 end
 
 
 """
-    kolmogorov_backward_inplace(Q, interval, method=Tsit5(), save=false)
+    kolmogorov_backward(Q, interval, method=:auto, save=false)
 
-return the solution of the Kolmogorov forward equation 
-returns initial condition and solution at time = interval
+Solve the Kolmogorov backward equation `dU/dt = -U * Q`, `U(0) = I`, to time `interval`.
+Supports `method` values `:auto` (default, uses matrix exponential), `:exp`, `:tsit5`,
+or any `OrdinaryDiffEq` algorithm (using the in-place `mul!`-based RHS `fkb!`).
 
 - `Q`: transition rate matrix
 - `interval`: interval between frames (total integration time)
 """
-function kolmogorov_backward(Q, interval, method=Tsit5(), save=false)
-    tspan = (0.0, interval)
-    prob = ODEProblem(fkb!, Matrix(I, size(Q)), tspan, Q)
+function kolmogorov_backward(Q, interval, method=:auto, save=false)
+    if method === :auto || method === :exp
+        return _kolmogorov_forward_exp(Q, -interval)
+    elseif method === :tsit5
+        return kolmogorov_backward(Q, interval, Tsit5(), save)
+    elseif method isa Symbol
+        throw(ArgumentError("Unknown Kolmogorov backward method :$method. Expected :auto, :exp, :tsit5, or an OrdinaryDiffEq solver such as Tsit5()."))
+    end
+    t_end = float(interval)
+    tspan = (zero(t_end), t_end)
+    u0 = Matrix{float(eltype(Q))}(I, size(Q))
+    prob = ODEProblem(fkb!, u0, tspan, Q)
     sol = solve(prob, method, save_everystep=save)
     sol.u[end]
 end
@@ -591,28 +1010,28 @@ Qtr is the transpose of the Markov process transition rate matrix Q
 #     kolmogorov_forward(Qtr', interval, method), normalized_nullspace(Qtr)
 # end
 
-function make_ap(rates::Vector, interval, components::TComponents, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(rates::Vector, interval, components::TComponents, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     Qtr = make_mat_T(components, rates) ##  transpose of the Markov process transition rate matrix Q
     kolmogorov_forward_fn(Qtr', interval, method), steady_state_vector(Qtr; solver=steady_state_solver)
 end
 
-function make_ap(rates, couplingStrength, interval, components::TCoupledComponents, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(rates, couplingStrength, interval, components::TCoupledComponents, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     Qtr = make_mat_TC(components, rates, couplingStrength)
     kolmogorov_forward_fn(Qtr', interval, method), steady_state_vector(Qtr; solver=steady_state_solver)
 end
 
-function make_ap(rates, coupling_rates, interval, components::TCoupledFullComponents, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(rates, coupling_rates, interval, components::TCoupledFullComponents, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     Qtr = make_mat_TC(components, rates, coupling_rates)
     kolmogorov_forward_fn(Qtr', interval, method), steady_state_vector(Qtr; solver=steady_state_solver)
 end
 
-function make_ap(r::Tuple{<:Vector}, interval, components::TComponents, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(r::Tuple{<:Vector}, interval, components::TComponents, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     r, couplingStrength = r
     Qtr = make_mat_TC(components, r, couplingStrength)
     kolmogorov_forward_fn(Qtr', interval, method), steady_state_vector(Qtr; solver=steady_state_solver)
 end
 
-function make_ap(rates, couplingStrength, interval, components::TForcedComponents, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(rates, couplingStrength, interval, components::TForcedComponents, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     r = set_rates_forced(rates,couplingStrength,components)
     Q = [make_mat_T(components, r[i]) for i in 1:2]
     a = [kolmogorov_forward_fn(Qtr', interval, method) for Qtr in Q]
@@ -636,7 +1055,7 @@ Arguments:
 - `N`: number of HMM states
 
 """
-function make_ap(r, interval, elementsT::Vector, N, method=Tsit5(); steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
+function make_ap(r, interval, elementsT::Vector, N, method=:auto; steady_state_solver::Symbol=:default, kolmogorov_forward_fn=kolmogorov_forward)
     Qtr = make_mat(elementsT, r, N) ##  transpose of the Markov process transition rate matrix Q
     kolmogorov_forward_fn(Qtr', interval, method), steady_state_vector(Qtr; solver=steady_state_solver)
 end
@@ -2144,7 +2563,7 @@ end
 
 """
 function _ll_hmm(a, p0, d, traces; hmm_stack::Symbol=HMM_STACK_MH)
-    _record_regularizer_stationary!(p0)
+    _record_regularizer_hmm!(a, p0)
     if hmm_stack === :batched
         return _ll_hmm_batched(a, p0, d, traces)
     end
@@ -2170,7 +2589,7 @@ end
 
 """
 function _ll_hmm(noiseparams::Vector, a, p0::Vector, reporter, traces; hmm_stack::Symbol=HMM_STACK_MH)
-    _record_regularizer_stationary!(p0)
+    _record_regularizer_hmm!(a, p0)
     if hmm_stack === :batched
         return _ll_hmm_batched(noiseparams, a, p0, reporter, traces)
     end
@@ -2456,10 +2875,10 @@ function _ll_hmm_forced(noiseparams::Vector, a, p0::Vector, reporter, traces; hm
 end
 
 """
-    _ll_hmm(r::Vector, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _ll_hmm(r::Vector, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _ll_hmm(r::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5(); hmm_stack::Symbol=HMM_STACK_MH)
+function _ll_hmm(r::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto; hmm_stack::Symbol=HMM_STACK_MH)
     kf = _hmm_kolmogorov_fn(hmm_stack)
     V = _hmm_stack_val(hmm_stack)
     ntr = length(traces)
@@ -2481,10 +2900,10 @@ function _ll_hmm(r::Vector, noiseparams::Vector, interval::Float64, components::
 end
 
 """
-    _ll_hmm(r, couplingStrength, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _ll_hmm(r, couplingStrength, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _ll_hmm(r::Vector, couplingStrength::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5(); hmm_stack::Symbol=HMM_STACK_MH)
+function _ll_hmm(r::Vector, couplingStrength::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto; hmm_stack::Symbol=HMM_STACK_MH)
     kf = _hmm_kolmogorov_fn(hmm_stack)
     V = _hmm_stack_val(hmm_stack)
     ntr = length(traces)
@@ -2553,10 +2972,10 @@ function _ll_hmm_grid(noiseparams::Vector, Ngrid::Int, a::Matrix, a_grid::Matrix
 end
 
 """
-    ll_hmm(r::Vector, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    ll_hmm(r::Vector, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _ll_hmm_grid(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5(); hmm_stack::Symbol=HMM_STACK_MH)
+function _ll_hmm_grid(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto; hmm_stack::Symbol=HMM_STACK_MH)
     kf = _hmm_kolmogorov_fn(hmm_stack)
     V = _hmm_stack_val(hmm_stack)
     ntr = length(traces)
@@ -2579,10 +2998,10 @@ function _ll_hmm_grid(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int,
 end
 
 """
-    ll_hmm(r, couplingStrength, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    ll_hmm(r, couplingStrength, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _ll_hmm_grid(r::Vector, couplingStrength::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5(); hmm_stack::Symbol=HMM_STACK_MH)
+function _ll_hmm_grid(r::Vector, couplingStrength::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto; hmm_stack::Symbol=HMM_STACK_MH)
     kf = _hmm_kolmogorov_fn(hmm_stack)
     V = _hmm_stack_val(hmm_stack)
     ntr = length(traces)
@@ -2622,7 +3041,7 @@ end
 
 """
 # no traits
-function ll_hmm(r::Tuple{T1,T2}, components::TComponents, reporter::HMMReporter, interval, trace, method=Tsit5(); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2}
+function ll_hmm(r::Tuple{T1,T2}, components::TComponents, reporter::HMMReporter, interval, trace, method=:auto; steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2}
     rates, noiseparams = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     if hmm_stack === HMM_STACK_AD
@@ -2642,7 +3061,7 @@ function ll_hmm(r::Tuple{T1,T2}, components::TComponents, reporter::HMMReporter,
 end
 
 # coupled (observed_units: when set, only these units have trace columns; full model still has all units)
-function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5(); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
+function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto; observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     if observed_units !== nothing
@@ -2667,7 +3086,7 @@ function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Ve
 end
 
 # full coupled matrix
-function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5(); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
+function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto; observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     coupling_rates = [couplingStrength[k] * rates[components.targets[k][1]][components.targets[k][2]]
                       for k in eachindex(components.targets)]
@@ -2694,7 +3113,7 @@ function ll_hmm(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter
 end
 
 # forced
-function ll_hmm(r::Tuple{T1,T2,T3}, components::TForcedComponents, reporter::HMMReporter, interval, trace, method=Tsit5(); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
+function ll_hmm(r::Tuple{T1,T2,T3}, components::TForcedComponents, reporter::HMMReporter, interval, trace, method=:auto; steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rates, couplingStrength, interval, components, method; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2705,7 +3124,7 @@ function ll_hmm(r::Tuple{T1,T2,T3}, components::TForcedComponents, reporter::HMM
 end
 
 # hierarchical
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6}, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6}, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(:auto, true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rshared[1], interval, components, method[1]; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2728,7 +3147,7 @@ function _filter_observed(reporter::Vector{HMMReporter}, noiseindividual, observ
 end
 
 # coupled, hierarchical
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(:auto, true); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, couplingshared, couplingindividual = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1]; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2743,7 +3162,7 @@ function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledComponent
 end
 
 # full coupled matrix, hierarchical
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(:auto, true); observed_units=nothing, steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, couplingshared, couplingindividual = r
     coupling_rates = [couplingshared[1][k] * rshared[1][components.targets[k][1]][components.targets[k][2]]
                       for k in eachindex(components.targets)]
@@ -2760,7 +3179,7 @@ function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFullCompo
 end
 
 # forced, hierarchical
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TForcedComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TForcedComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(:auto, true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, couplingshared, couplingindividual = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1]; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2779,7 +3198,7 @@ end
     
 """
 # grid
-function ll_hmm(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval, trace, method=Tsit5(); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
+function ll_hmm(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval, trace, method=:auto; steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3}
     r, noiseparams, pgrid = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(r, interval, components, method; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2789,7 +3208,7 @@ function ll_hmm(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, reporte
 end
 
 # coupled, grid
-function ll_hmm(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5(); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4}
+function ll_hmm(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto; steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4}
     r, noiseparams, couplingStrength, pgrid = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(r, couplingStrength, interval, components, method; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2799,7 +3218,7 @@ function ll_hmm(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledComponent
 end
 
 # hierarchical, grid
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method=(Tsit5(), true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method=(:auto, true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, pgridshared, pgridindividual = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rshared[1], interval, components, method[1]; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2814,7 +3233,7 @@ function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components::TComp
 end
 
 # coupled, hierarchical, grid
-function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method=(Tsit5(), true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}
+function ll_hmm(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method=(:auto, true); steady_state_solver::Symbol=:default, hmm_stack::Symbol=HMM_STACK_MH) where {T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, couplingshared, couplingindividual, pgridshared, pgridindividual = r
     kf = _hmm_kolmogorov_fn(hmm_stack)
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1]; steady_state_solver=steady_state_solver, kolmogorov_forward_fn=kf)
@@ -2926,10 +3345,10 @@ function _predict_trace(noiseparams::Vector, a::Matrix, p0::Vector, reporter, tr
 end
 
 """
-    _predict_trace(r::Vector, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _predict_trace(r::Vector, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _predict_trace(r::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+function _predict_trace(r::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
     states = Vector{Int}[]
     d = Vector[]
     for i in eachindex(traces)
@@ -2943,10 +3362,10 @@ function _predict_trace(r::Vector, noiseparams::Vector, interval::Float64, compo
 end
 
 """
-    _predict_trace(r, couplingStrength, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _predict_trace(r, couplingStrength, noiseparams, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _predict_trace(r::Vector, couplingStrength::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+function _predict_trace(r::Vector, couplingStrength::Vector, noiseparams::Vector, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
     states = Vector{Int}[]
     d = Vector[]
     for i in eachindex(traces)
@@ -3002,10 +3421,10 @@ function _predict_trace(noiseparams::Vector, Ngrid::Int, a::Matrix, a_grid::Matr
 end
 
 """
-    _predict_trace(r::Vector, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _predict_trace(r::Vector, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _predict_trace(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+function _predict_trace(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
     states = Vector{Int}[]
     d = Vector[]
     for i in eachindex(traces)
@@ -3020,10 +3439,10 @@ function _predict_trace(r::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::In
 end
 
 """
-    _predict_trace(r, couplingStrength, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+    _predict_trace(r, couplingStrength, noiseparams, pgrid, Ngrid, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
 
 """
-function _predict_trace(r::Vector, couplingStrength::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=Tsit5())
+function _predict_trace(r::Vector, couplingStrength::Vector, noiseparams::Vector, pgrid::Vector, Ngrid::Int, interval::Float64, components::AbstractComponents, reporter, traces, method=:auto)
     states = Vector{Int}[]
     d = Vector[]
     for i in eachindex(traces)
@@ -3043,7 +3462,7 @@ end
 
 """
 # no traits
-function predict_trace(r::Tuple{T1,T2}, components::TComponents, reporter::HMMReporter, interval, trace, method=Tsit5()) where {T1,T2}
+function predict_trace(r::Tuple{T1,T2}, components::TComponents, reporter::HMMReporter, interval, trace, method=:auto) where {T1,T2}
     r, noiseparams = r
     a, p0 = make_ap(r, interval, components, method)
     d = set_d(noiseparams, reporter)
@@ -3051,7 +3470,7 @@ function predict_trace(r::Tuple{T1,T2}, components::TComponents, reporter::HMMRe
 end
 
 # coupled
-function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5()) where {T1,T2,T3}
+function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     a, p0 = make_ap(rates, couplingStrength, interval, components, method)
     observed_units = findall(rp -> rp.n > 0, reporter)
@@ -3062,7 +3481,7 @@ function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledComponents, repor
     _predict_trace(a, p0, d, trace[1])
 end
 
-function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5()) where {T1,T2,T3}
+function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     coupling_rates = [couplingStrength[k] * rates[components.targets[k][1]][components.targets[k][2]]
                       for k in eachindex(components.targets)]
@@ -3076,7 +3495,7 @@ function predict_trace(r::Tuple{T1,T2,T3}, components::TCoupledFullComponents, r
 end
 
 # hierarchical
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6}, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6}, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(:auto, true)) where {T1,T2,T3,T4,T5,T6}
     rshared, rindividual, noiseshared, noiseindividual, _, _ = r
     a, p0 = make_ap(rshared[1], interval, components, method[1])
     d = set_d(noiseshared[1], reporter)
@@ -3089,7 +3508,7 @@ function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6}, components::TComponents, rep
 end
 
 # coupled, hierarchical
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(:auto, true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, _, _, couplingshared, couplingindividual = r
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1])
     observed_units = findall(rp -> rp.n > 0, reporter)
@@ -3107,7 +3526,7 @@ function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledCo
 end
 
 # coupled full, hierarchical
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFullComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method::Tuple=(:auto, true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, _, _, couplingshared, couplingindividual = r
     coupling_rates_shared = [couplingshared[1][k] * rshared[1][components.targets[k][1]][components.targets[k][2]]
                              for k in eachindex(components.targets)]
@@ -3127,7 +3546,7 @@ function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TCoupledFu
 end
 
 # forced
-function predict_trace(r::Tuple{T1,T2,T3}, components::TForcedComponents, reporter::HMMReporter, interval, trace, method=Tsit5()) where {T1,T2,T3}
+function predict_trace(r::Tuple{T1,T2,T3}, components::TForcedComponents, reporter::HMMReporter, interval, trace, method=:auto) where {T1,T2,T3}
     rates, noiseparams, couplingStrength = r
     a, p0 = make_ap(rates, couplingStrength, interval, components, method)
     d = (1, set_d(noiseparams, reporter))
@@ -3135,7 +3554,7 @@ function predict_trace(r::Tuple{T1,T2,T3}, components::TForcedComponents, report
 end
 
 # forced, hierarchical
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TForcedComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, components::TForcedComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method::Tuple=(:auto, true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, _, _, couplingshared, couplingindividual = r
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1])
     d = (1, set_d(noiseshared[1], reporter))
@@ -3153,7 +3572,7 @@ end
     
 """
 # grid
-function predict_trace(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval, trace, method=Tsit5()) where {T1,T2,T3}
+function predict_trace(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval, trace, method=:auto) where {T1,T2,T3}
     r, noiseparams, pgrid = r
     a, p0 = make_ap(r, interval, components, method)
     a_grid = make_a_grid(pgrid[1], Ngrid)
@@ -3162,7 +3581,7 @@ function predict_trace(r::Tuple{T1,T2,T3}, Ngrid::Int, components::TComponents, 
 end
 
 # coupled, grid
-function predict_trace(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=Tsit5()) where {T1,T2,T3,T4}
+function predict_trace(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval, trace, method=:auto) where {T1,T2,T3,T4}
     r, noiseparams, couplingStrength, pgrid = r
     a, p0 = make_ap(r, couplingStrength, interval, components, method)
     a_grid = make_a_grid(pgrid[1][1], Ngrid)
@@ -3171,7 +3590,7 @@ function predict_trace(r::Tuple{T1,T2,T3,T4}, Ngrid::Int, components::TCoupledCo
 end
 
 # hierarchical, grid
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components::TComponents, reporter::HMMReporter, interval::Float64, trace::Tuple, method=(:auto, true)) where {T1,T2,T3,T4,T5,T6,T7,T8}
     rshared, rindividual, noiseshared, noiseindividual, pindividual, rhyper, pgridshared, pgridindividual = r
     a, p0 = make_ap(rshared[1], interval, components, method[1])
     a_grid = make_a_grid(pgridshared[1][1], Ngrid)
@@ -3184,7 +3603,7 @@ function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8}, Ngrid::Int, components
 end
 
 # coupled, hierarchical, grid
-function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method=(Tsit5(), true)) where {T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}
+function predict_trace(r::Tuple{T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}, Ngrid::Int, components::TCoupledComponents, reporter::Vector{HMMReporter}, interval::Float64, trace::Tuple, method=(:auto, true)) where {T1,T2,T3,T4,T5,T6,T7,T8,T9,T10}
     rshared, rindividual, _, noiseindividual, _, _, couplingshared, couplingindividual, pgridshared, pgridindividual = r
     a, p0 = make_ap(rshared[1], couplingshared[1], interval, components, method[1])
     a_grid = make_a_grid(pgridshared[1][1], Ngrid)
@@ -4556,7 +4975,7 @@ function posterior_burst_probability(
     reporters_per_state,
     probfn,
     interval;
-    method=Tsit5(),
+    method=:auto,
 )
     rr = collect(r)
     a, p0 = make_ap(rr, interval, components, method)
@@ -4580,7 +4999,7 @@ function posterior_burst_probability(
     onstates=Int[],
     probfn=prob_Gaussian,
     splicetype::String="",
-    method=Tsit5(),
+    method=:auto,
 )
     components = TComponents(transitions, G, R, S, insertstep, splicetype)
     reporters_per_state = num_reporters_per_state(G, R, S, insertstep, onstates, sum)
@@ -4636,7 +5055,7 @@ function burst_prediction_auc(
     onstates=Int[],
     probfn=prob_Gaussian,
     splicetype::String="",
-    method=Tsit5(),
+    method=:auto,
     intensity_col::Int=1,
     reporter_col::Int=2,
 )

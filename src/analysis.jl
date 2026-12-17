@@ -2548,10 +2548,10 @@ Create trace data model from existing TraceData object and model parameters.
 function make_trace_datamodel(data::TraceData, rin, transitions, G, R, S, insertstep, probfn=prob_Gaussian, noiseparams=4, splicetype="", state=true, hierarchical=false, coupling=tuple(), grid=nothing, zeromedian=false)
     if hierarchical
         h = (2, [8], ())
-        method = (Tsit5(), true)
+        method = (:auto, true)
     else
         h = ()
-        method = Tsit5()
+        method = :auto
     end
     if !isempty(coupling)
         n_units = G isa Tuple ? length(G) : 2
@@ -2853,9 +2853,9 @@ function make_traces_dataframe(data::AbstractTraceData, rin, transitions, G, R, 
         df === nothing || return df
     end
     if is_hierarchical
-        method = (Tsit5(), true)
+        method = (:auto, true)
     else
-        method = Tsit5()
+        method = :auto
     end
     if !isempty(coupling) && G isa Tuple
         n_units = length(G)
@@ -4429,7 +4429,7 @@ function simulate_burst_observability_auc(
     onstates=Int[],
     probfn=prob_Gaussian,
     splicetype::String="",
-    method=Tsit5(),
+    method=:auto,
     warmupsteps::Int=1000,
 )
     traces = simulate_trace_vector(collect(r), transitions, G, R, S, insertstep, interval, totaltime, ntraces;
@@ -4487,7 +4487,7 @@ function simulate_fit_burst_identifiability_auc(
     onstates=Int[],
     probfn=prob_Gaussian,
     splicetype::String="",
-    method=Tsit5(),
+    method=:auto,
     warmupsteps::Int=1000,
     simfolder::String=mktempdir(prefix="stochasticgene-burst-identifiability-"),
     datacond::String="sim",

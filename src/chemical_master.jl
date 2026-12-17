@@ -369,6 +369,10 @@ function _time_evolve_method(method)
         return _time_evolve_method(first(method))
     elseif method isa Integer
         return method == 1 ? Tsit5() : nothing
+    elseif method === :auto || method === :exp || method === :uniformization
+        return nothing
+    elseif method === :tsit5
+        return Tsit5()
     else
         return method
     end
@@ -410,7 +414,7 @@ end
 in place update of du of ODE system for DifferentialEquations,jl
 """
 function fevolve!(du, u::Vector, p, t)
-    du .= p * u
+    mul!(du, p, u)
 end
 
 function fevolve(u::Vector, p, t)

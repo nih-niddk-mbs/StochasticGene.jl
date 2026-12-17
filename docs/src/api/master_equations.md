@@ -112,9 +112,27 @@ rule is added: retain `solver=:augmented` for the existing reverse-mode path.
 Benchmark on the actual model before choosing a solver; dense finite-state
 blocks can be expensive for large coupled configurations.
 
+## HMM Transition Matrix Solvers (`kolmogorov_forward`)
+
+Trace HMM likelihoods compute the frame-to-frame transition matrix $A = \exp(\Delta t\, Q)$
+via [`kolmogorov_forward`](@ref) (default `method = :auto`). Available `method` options:
+
+| `method` | Algorithm | When to use |
+|:--|:--|:--|
+| `:auto` (default) | Dispatches via [`select_kolmogorov_method`](@ref) | Default for `fit`, `make_ap`, `ll_hmm`, and `kolmogorov_forward`: chooses `:uniformization` for sparse (sub-)stochastic CTMC generators (`nnz < 25%` of $N^2$) and `:exp` otherwise |
+| `:uniformization` | Sparse uniformization ($P = I + Q / \gamma$) + Horner series + BLAS3 scaling-and-squaring | Sparse CTMC generators; $O(N \cdot \mathrm{nnz}(Q))$ when non-stiff, logarithmic in stiffness, machine-precision exact, strictly nonnegative |
+| `:exp` | Higham scaling-and-squaring Padé (`LinearAlgebra.exp!`, or `_matrix_exp_dispatch` for AD/generic types) | Dense generators, high fill-in, general (non-generator) matrices, negative intervals, or `ForwardDiff.Dual` |
+| `:tsit5` or `Tsit5()` (any `OrdinaryDiffEq` algorithm) | Matrix ODE integration with zero-allocation `mul!`-based `fkf!` | Explicit ODE integration or custom SciML algorithms |
+
+For hierarchical trace models, pass a 2-tuple `(method, shared::Bool)` (e.g. `method = (:auto, true)`).
+
 ## API
 
 ```@docs
+kolmogorov_forward
+kolmogorov_backward
+select_kolmogorov_method
+StochasticGene.kolmogorov_forward_ad
 StochasticGene.TransientMasterProblem
 TransientMasterProblemAB
 TransientMasterProblemStateMu

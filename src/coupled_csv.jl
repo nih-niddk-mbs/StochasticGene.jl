@@ -327,7 +327,7 @@ function build_coupled_fit_spec_from_csv_cells(
     coupling_fp = [totalrates + i for i in fitted_coupling_locals]
     fittedparam = Int[vcat(target_inds, coupling_fp)...]
 
-    method = hierarchical ? (Tsit5(), true) : Tsit5()
+    method = hierarchical ? (:auto, true) : :auto
     n_u = n_observed_trace_units(coupling)
     trace_specs_eff = if isempty(trace_specs)
         default_trace_specs_for_coupled((interval, 1.0, tracetime), zeromedian, n_u)
