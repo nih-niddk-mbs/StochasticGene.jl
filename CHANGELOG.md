@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.3.0
+
+- Added `CrossCorrelationRegularizer` (subtype of `AbstractRegularizer`) for coupled
+  Metropolis–Hastings trace fits, enabling weighted penalties on finite-trace-centered
+  (or population) reporter and binary ON cross-covariance and autocovariance while
+  keeping reported raw likelihoods, ML selection, and AIC unpenalized.
+- Sped up `kolmogorov_forward` and `kolmogorov_backward` and set `method = :auto`
+  (dispatched via `select_kolmogorov_method`) as the default across trace HMM and
+  fitting entry points:
+  - Replaced allocating RHS updates in `fkf!`, `fkb!`, and `fevolve!` with in-place `mul!`.
+  - Added `:uniformization` (sparse uniformization with Horner evaluation and BLAS-aware
+    cost-optimal scaling-and-squaring — strictly nonnegative, machine-precision exact,
+    and logarithmic in stiffness) and `:exp` (single-allocation `LinearAlgebra.exp!`
+    with `_matrix_exp_dispatch` fallback for AD/generic types).
+  - `:auto` selects `:uniformization` for sparse CTMC generators and `:exp` otherwise;
+    `:tsit5` and `OrdinaryDiffEq` algorithms (e.g. `Tsit5()`) remain supported.
+- Fixed non-hierarchical coupled `ll_hmm` to filter out unobserved hidden units
+  (`reporter.n == 0`) when `observed_units` is not explicitly specified, matching the
+  hierarchical path.
+
 ## 2.2.2
 
 - Correct first-passage propagation for dwell histograms with a positive lower

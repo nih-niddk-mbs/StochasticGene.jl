@@ -1,6 +1,6 @@
 # Version 2.0
 
-## Unreleased
+## Version 2.3.0
 
 - Sped up [`kolmogorov_forward`](@ref) (and [`kolmogorov_backward`](@ref)) with three
   improvements and a new default `method = :auto` (via [`select_kolmogorov_method`](@ref)):
@@ -8,15 +8,17 @@
      using in-place `mul!`.
   2. Added `:exp` (single-allocation materialization + `LinearAlgebra.exp!` scaling-and-squaring
      Padé, with `_matrix_exp_dispatch` for generic/AD types).
-  3. Added `:uniformization` (sparse uniformization with Horner evaluation and BLAS3
-     scaling-and-squaring — strictly nonnegative, machine-precision exact, $O(N \cdot \mathrm{nnz}(Q))$
-     when non-stiff, and logarithmic in stiffness).
+  3. Added `:uniformization` (sparse uniformization with Horner evaluation and BLAS-aware
+     cost-optimal scaling-and-squaring — strictly nonnegative, machine-precision exact,
+     $O(N \cdot \mathrm{nnz}(Q))$ when non-stiff, and logarithmic in stiffness).
   `method = :auto` selects `:uniformization` for sparse CTMC generators and `:exp` for dense,
   non-generator, or AD matrices; existing `Tsit5()` / `OrdinaryDiffEq` methods remain supported.
 - Added [`CrossCorrelationRegularizer`](@ref) (subtype of [`AbstractRegularizer`](@ref))
   for coupled MH trace fits, enabling weighted penalties on finite-trace-centered
   (or population) reporter/ON cross-covariance and autocovariance while keeping
   reported raw likelihoods, ML selection, and AIC unpenalized.
+- Fixed non-hierarchical coupled `ll_hmm` to filter unobserved hidden units
+  (`reporter.n == 0`) when `observed_units` is `nothing`, matching the hierarchical path.
 
 ## Version 2.2.2
 
