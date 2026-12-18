@@ -376,7 +376,7 @@ end
 
 function makeswarm_genes(genes::Vector{String}; nchains::Int=2, nthreads=1, swarmfile::String="fit", batchsize=nothing, juliafile::String="fitscript", datatype::String="rna", dttype=String[], datapath="", cell::String="HCT116", datacond="MOCK", traceinfo=nothing, resultfolder::String="HCT116_test", label::String="",
     fittedparam::Vector=Int[], fixedeffects=tuple(), transitions::Tuple=([1, 2], [2, 1]), G::Int=2, R::Int=0, S::Int=0, insertstep::Int=1, coupling=tuple(), TransitionType="", grid=nothing, root=".", elongationtime=6.0, priormean=Float64[], priorcv=10.0, nalleles=1, onstates=Int[], decayrate=-1.0, splicetype="", probfn=prob_Gaussian, noisepriors=[], hierarchical=tuple(), ratetype="median",
-    propcv=0.01, maxtime=60.0, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method="Tsit5()", src="", zeromedian=false, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, rna_truncation=:legacy, trace_specs=[], dwell_specs=[], filedir=".", project="", sysimage="", scheduler=:swarm, scheduler_jobs::Int=16, slurm_mem::String="4G", slurm_time::String="02:00:00", slurm_jobname::String="sg-fit",
+    propcv=0.01, maxtime=60.0, samplesteps::Int=1000000, warmupsteps=0, temp=1.0, temprna=1.0, burst=false, optimize=false, writesamples=false, method=":auto", src="", zeromedian=false, datacol=3, ejectnumber=1, yieldfactor::Float64=1.0, rna_truncation=:legacy, trace_specs=[], dwell_specs=[], filedir=".", project="", sysimage="", scheduler=:swarm, scheduler_jobs::Int=16, slurm_mem::String="4G", slurm_time::String="02:00:00", slurm_jobname::String="sg-fit",
     inference_method=nothing, sample_stride=nothing, parallel=nothing, device=nothing, merge_max_memory=nothing, merge_max_gb=nothing, likelihood_executor=nothing, gradient_checkpoint_length=nothing, proposal_cv_rates=nothing, proposal_cv_noise=nothing, init_jitter=nothing, init_jitter_individual=nothing, init_jitter_noise=nothing)
     if !isempty(filedir) && !isdir(filedir)
         mkpath(filedir)
@@ -489,9 +489,21 @@ function write_swarmfile_keys(sfile, nchains, nthreads, juliafile_base::String, 
     close(f)
 end
 
+function _format_method_expr(v)::String
+    if v isa Tuple && length(v) == 2 && v[2] isa Bool
+        return "($(_format_method_expr(v[1])), $(v[2]))"
+    elseif v isa Symbol
+        return repr(v)
+    elseif occursin("Tsit5", string(typeof(v)))
+        return "StochasticGene.Tsit5()"
+    end
+    return repr(v)
+end
+
 function _format_fit_override(k::Symbol, v)::Union{String,Nothing}
     v === nothing && return nothing
     v === prob_Gaussian && return "$k=prob_Gaussian"
+    k === :method && return "$k=" * _format_method_expr(v)
     if occursin("Tsit5", string(typeof(v)))
         return "$k=StochasticGene.Tsit5()"
     end
@@ -546,11 +558,7 @@ function _format_fit_full_kw(k::Symbol, v)::String
     if k === :probfn
         return "$k=" * (v === prob_Gaussian ? "prob_Gaussian" : repr(v))
     elseif k === :method
-        if v isa Tuple && length(v) == 2 && v[2] === true
-            return "$k=(StochasticGene.Tsit5(), true)"
-        elseif occursin("Tsit5", string(typeof(v)))
-            return "$k=StochasticGene.Tsit5()"
-        end
+        return "$k=" * _format_method_expr(v)
     end
     formatted = _format_fit_override(k, v)
     formatted !== nothing && return formatted
@@ -650,7 +658,8 @@ function write_fitfile_genes(fitfile, nchains, datatype, datapath, cell, datacon
     if datacond_q isa AbstractString
         datacond_q = "$s$datacond_q$s"
     end
-    line = "@time fit($nchains, $s$datatype$s, $datapath, ARGS[1], $s$cell$s, $datacond_q, $s$resultfolder$s, $s$label$s, $fittedparam, $fixedeffects, $transitions, $G, $R, $S, $insertstep, $coupling, $grid, $s$root$s, $maxtime, $elongationtime, $priormean, $priorcv, $nalleles, $onstates, $decayrate, $s$splicetype$s, $probfn, $noisepriors, $hierarchical, $s$ratetype$s, $propcv, $samplesteps, $warmupsteps, $temp, $temprna, $burst, $optimize, $writesamples, $method, $zeromedian, $datacol, $ejectnumber, $yieldfactor, $trace_specs, $dwell_specs"
+    method_expr = method isa AbstractString ? method : _format_method_expr(method)
+    line = "@time fit($nchains, $s$datatype$s, $datapath, ARGS[1], $s$cell$s, $datacond_q, $s$resultfolder$s, $s$label$s, $fittedparam, $fixedeffects, $transitions, $G, $R, $S, $insertstep, $coupling, $grid, $s$root$s, $maxtime, $elongationtime, $priormean, $priorcv, $nalleles, $onstates, $decayrate, $s$splicetype$s, $probfn, $noisepriors, $hierarchical, $s$ratetype$s, $propcv, $samplesteps, $warmupsteps, $temp, $temprna, $burst, $optimize, $writesamples, $method_expr, $zeromedian, $datacol, $ejectnumber, $yieldfactor, $trace_specs, $dwell_specs"
     extra = String[]
     if dttype !== nothing && !(dttype isa AbstractVector && isempty(dttype))
         push!(extra, "dttype=" * repr(dttype))

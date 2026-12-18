@@ -191,6 +191,52 @@ are not independent FISH data. Stationary occupancy is not trace-centered
 covariance. Hard-Viterbi target fractions may be biased relative to latent
 occupancy; validate strengths using simulated decoding and held-out traces.
 
+## Optional Cross-Correlation Regularization
+
+Coupled MH trace fits can also penalize lagged cross-covariance (or
+autocovariance when `units[1] == units[2]`) using
+[`CrossCorrelationRegularizer`](@ref). Positive lag means `units[1]` at `t`
+against `units[2]` at `t + lag`, with `lags` in the same time units as
+`data.interval`:
+
+```julia
+# Signed lags (minutes) matching integer multiples of data.interval.
+# Positive lag: enhancer (unit 2) leads gene (unit 1).
+lags = collect(-120.0:10/3:120.0)
+target = target_cc_reporters # empirical trace-centered cross-covariance
+variance = [abs(t) <= 60.0 ? (1.5e-3)^2 : (4.0e-3)^2 for t in lags]
+
+xcor_pen = CrossCorrelationRegularizer(lags, target;
+    covariance=variance, strength=5.0, units=(2, 1),
+    observable=:reporters, trace_center=true)
+
+# Combine multiple regularizers (e.g. reporters + ON, or cross + auto):
+# regularizers=(xcor_pen,)
+```
+
+Key behaviors:
+
+- `observable` selects `:reporters` (latent reporter count) or `:ON` (binary
+  `reporters > 0`).
+- `trace_center=true` (default) precomputes the exact linear operator matching
+  `finite_trace_center_correlation` over the trace lengths of `data` (or an
+  explicit `window_lengths` vector). Set `trace_center=false` for the
+  infinite-record centered covariance `E[X(t)Y(t+lag)] - E[X]E[Y]`.
+- `covariance` accepts either a symmetric positive-semidefinite `L x L` matrix
+  (such as a paired-trace bootstrap covariance) or a length-`L` vector of
+  positive variances. The penalty is `strength/2 * delta' * pinv(covariance) * delta`.
+- Each MH evaluation reuses the already-computed 1-frame HMM transition matrix
+  `a` and stationary distribution `p0` via matrix-vector propagation (no extra
+  stationary solve or `N^3` matrix powers).
+- Raw `ll`, ML selection, AIC, and pointwise WAIC inputs remain unpenalized,
+  and `regularization_report(param, data, model; regularizers=(xcor_pen,))`
+  returns predicted curves in `report.predictions` alongside raw likelihood
+  and penalty terms.
+- As with `JointResidenceRegularizer`, targets computed from Viterbi-called
+  tracks of the same dataset are composite objectives rather than independent
+  data; validate fitted models by forward simulation and identical Viterbi
+  decoding.
+
 ## Many Genes
 
 For scRNA/RNA histogram sweeps, generate one shared fitscript and one command

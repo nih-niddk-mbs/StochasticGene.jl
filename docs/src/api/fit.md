@@ -226,6 +226,22 @@ Gaussian/exGaussian units. Saved per-unit noise priors take precedence in the
 correlation file writers. Low-level `simulator` calls still require the
 appropriate explicit `noiseparams` count for non-Gaussian emission families.
 
+### Optional Regularizers (`regularizers=...`)
+
+Coupled MH trace fits with a single shared stationary distribution accept
+optional penalties via `regularizers=(...)`, including stationary joint ON/OFF
+occupancy ([`JointResidenceRegularizer`](@ref)) and finite-trace-centered or
+population lagged cross-/auto-covariance ([`CrossCorrelationRegularizer`](@ref)).
+See [Parallel Processing](../examples/parallel_processing.md#Optional-Cross-Correlation-Regularization)
+for usage examples and caveats.
+
+```@docs
+AbstractRegularizer
+JointResidenceRegularizer
+CrossCorrelationRegularizer
+regularization_report
+```
+
 ## Quick-start helpers
 
 For steady-state RNA histograms, `fit_rna` wraps `fit` with defaults:

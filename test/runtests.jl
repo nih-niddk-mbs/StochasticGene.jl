@@ -23,6 +23,7 @@ using StochasticGene
 using Test
 
 include("batched_forward_tests.jl")
+include("kolmogorov_forward_tests.jl")
 include("regularizer_tests.jl")
 include("exgaussian_tests.jl")
 include("correlation_stack_tests.jl")

@@ -155,7 +155,7 @@ export CSV, DataFrame, Tsit5, lsoda, mean, norm, sparse
 export fit, fit_default_spec, fit_coupled_default_spec, run_inference, load_options
 export metropolis_hastings, run_mh, run_nuts_fit, logposterior
 export GenePosteriorLogDensity, NUTSOptions, ADVIOptions
-export AbstractRegularizer, JointResidenceRegularizer, regularization_report
+export AbstractRegularizer, JointResidenceRegularizer, CrossCorrelationRegularizer, regularization_report
 export INFERENCE_ADVI, INFERENCE_CHOICES, INFERENCE_MH, INFERENCE_NUTS
 export maxtime_seconds
 
@@ -179,6 +179,7 @@ export prior_context, set_priormean_empty, prior_ratemean_trace, trace_prior_var
 export normalize_trace_specs_legacy_t_end!, mean_elongationtime, n_observed_trace_units
 export combined_modalities, reconstruct_tracerna
 export HMM_STACK_MH, HMM_STACK_AD, set_hmm_zygote_checkpoint_steps!, hmm_zygote_checkpoint_steps
+export kolmogorov_forward, kolmogorov_backward, select_kolmogorov_method
 
 # Shared and recursive hierarchy helpers.
 export hierarchy_assignments, hierarchy_node_names, hierarchy_parameter_groups
